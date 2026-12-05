@@ -18,9 +18,13 @@ function Invoke-ExecAssignPolicy {
     $AssignTo = $Request.Body.AssignTo
     $PlatformType = $Request.Body.platformType
     $ExcludeGroup = $Request.Body.excludeGroup
+    $ExcludeGroupIdsRaw = $Request.Body.ExcludeGroupIds
+    $ExcludeGroupNamesRaw = $Request.Body.ExcludeGroupNames
     $GroupIdsRaw = $Request.Body.GroupIds
+    # Group display names to assign to (array or comma-separated); resolved to group ids when no GroupIds are given
     $GroupNamesRaw = $Request.Body.GroupNames
     $AssignmentMode = $Request.Body.assignmentMode
+    $AssignmentDirection = $Request.Body.assignmentDirection
     $AssignmentFilterName = $Request.Body.AssignmentFilterName
     $AssignmentFilterType = $Request.Body.AssignmentFilterType
 
@@ -41,16 +45,56 @@ function Invoke-ExecAssignPolicy {
 
     $GroupIds = Get-StandardizedList -InputObject $GroupIdsRaw
     $GroupNames = Get-StandardizedList -InputObject $GroupNamesRaw
+    $ExcludeGroupIds = Get-StandardizedList -InputObject $ExcludeGroupIdsRaw
+    $ExcludeGroupNames = Get-StandardizedList -InputObject $ExcludeGroupNamesRaw
 
     # Validate and default AssignmentMode
     if ([string]::IsNullOrWhiteSpace($AssignmentMode)) {
-        $AssignmentMode = 'replace'
+        $AssignmentMode = 'append'
     }
 
     $AssignTo = if ($AssignTo -ne 'on') { $AssignTo }
 
+    # assignmentDirection is sent only by the Custom Group action and switches that request to
+    # direction-scoped Replace (preserve the other direction + All Users/All Devices broad targets).
+    if (-not [string]::IsNullOrWhiteSpace($AssignmentDirection)) {
+        $AssignmentDirection = $AssignmentDirection.ToLower()
+        if ($AssignmentDirection -notin @('include', 'exclude')) {
+            $AssignmentDirection = $null
+        }
+    } else {
+        $AssignmentDirection = $null
+    }
+
+    # 'Clear all exclusions' is a Custom Group Exclude + Replace request with no groups selected.
+    $IsClearExclusions = ($AssignmentDirection -eq 'exclude') -and ($AssignmentMode -eq 'replace')
+
+    # Safety net for legacy/API callers (no assignmentDirection): an exclude-only request in
+    # 'replace' mode would post just the exclusion target and wipe every existing assignment. The
+    # Custom Group action sends assignmentDirection and uses direction-scoped Replace instead.
+    $IsExcludeOnly = (-not $AssignTo -and @($GroupIds).Count -eq 0 -and @($GroupNames).Count -eq 0) -and
+    (@($ExcludeGroupIds).Count -gt 0 -or -not [string]::IsNullOrWhiteSpace($ExcludeGroup))
+    if ($IsExcludeOnly -and $AssignmentMode -eq 'replace' -and -not $AssignmentDirection) {
+        $AssignmentMode = 'append'
+    }
+
     $Results = try {
-        if ($AssignTo -or @($GroupIds).Count -gt 0) {
+        # As GroupName, a group called 'AllDevices' or 'On' would hit the broad-target switch and assign tenant-wide
+        if (-not $AssignTo -and @($GroupIds).Count -eq 0 -and @($GroupNames).Count -gt 0) {
+            $TenantGroups = New-GraphGetRequest -uri 'https://graph.microsoft.com/beta/groups?$select=id,displayName&$top=999' -tenantid $TenantFilter
+            $GroupIds = foreach ($Name in $GroupNames) {
+                $Match = @($TenantGroups.Where({ $_.displayName -eq $Name }))
+                if ($Match.Count -eq 0) {
+                    throw [System.Management.Automation.ItemNotFoundException]::new("Group '$Name' was not found. Policy not assigned.")
+                }
+                if ($Match.Count -gt 1) {
+                    throw [System.ArgumentException]::new("Group name '$Name' matches $($Match.Count) groups; send GroupIds instead. Policy not assigned.")
+                }
+                $Match[0].id
+            }
+        }
+
+        if ($AssignTo -or @($GroupIds).Count -gt 0 -or @($ExcludeGroupIds).Count -gt 0 -or -not [string]::IsNullOrWhiteSpace($ExcludeGroup) -or $IsClearExclusions) {
             $params = @{
                 PolicyId       = $ID
                 TenantFilter   = $TenantFilter
@@ -76,6 +120,18 @@ function Invoke-ExecAssignPolicy {
                 $params.ExcludeGroup = $ExcludeGroup
             }
 
+            if (@($ExcludeGroupIds).Count -gt 0) {
+                $params.ExcludeGroupIds = @($ExcludeGroupIds)
+            }
+
+            if (@($ExcludeGroupNames).Count -gt 0) {
+                $params.ExcludeGroupNames = @($ExcludeGroupNames)
+            }
+
+            if ($AssignmentDirection) {
+                $params.AssignmentDirection = $AssignmentDirection
+            }
+
             if (-not [string]::IsNullOrWhiteSpace($AssignmentFilterName)) {
                 $params.AssignmentFilterName = $AssignmentFilterName
             }
@@ -92,7 +148,7 @@ function Invoke-ExecAssignPolicy {
         }
     } catch {
         "$($_.Exception.Message)"
-        $StatusCode = [HttpStatusCode]::InternalServerError
+        $StatusCode = Get-CippErrorStatusCode -ErrorRecord $_
     }
 
 
